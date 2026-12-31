@@ -206,6 +206,9 @@ func TestMonthReport(t *testing.T) {
 	addInstall(t, db, "same-day-reinstall", "2026-03-20 11:00", "2026-03-21 11:00")
 	addInstall(t, db, "into-april", "2026-03-31 23:30", "2026-04-02 12:00") // Already April in UTC.
 	addInstall(t, db, "gone-before", "2026-02-01 12:00", "2026-02-28 23:59")
+	addInstall(t, db, "came-back", "2026-01-05 12:00", "2026-02-10 12:00")
+	addInstall(t, db, "came-back", "2026-03-30 12:00", "2026-04-05 12:00")
+	addInstall(t, db, "came-back", "2026-04-10 12:00", "")
 	addInstall(t, db, "not-yet", "2026-04-01 00:00", "")
 
 	for _, row := range []struct {
@@ -232,7 +235,7 @@ func TestMonthReport(t *testing.T) {
 	for _, tenant := range report.Tenants {
 		days[tenant.Tenant] = tenant.DaysInstalled
 	}
-	want := map[string]int{"all-month": 31, "one-day": 1, "overnight": 2, "same-day-reinstall": 2, "into-april": 1}
+	want := map[string]int{"all-month": 31, "one-day": 1, "overnight": 2, "same-day-reinstall": 2, "into-april": 1, "came-back": 2}
 	if !reflect.DeepEqual(days, want) {
 		t.Errorf("days installed: got %v want %v", days, want)
 	}
@@ -245,12 +248,13 @@ func TestMonthReport(t *testing.T) {
 
 TENANT               DAYS INSTALLED   DAYS ACTIVE   FILES   ROWS   INSTALLED
 all-month            31               2             3       40     2024-05-01 to now
+came-back            2                0             0       0      2026-01-05 to 2026-02-10, 2026-03-30 to 2026-04-05
 into-april           1                0             0       0      2026-03-31 to 2026-04-02
 one-day              1                0             0       0      2026-03-10 to 2026-03-10
 overnight            2                0             0       0      2026-03-10 to 2026-03-11
 same-day-reinstall   2                0             0       0      2026-03-20 to 2026-03-20, 2026-03-20 to 2026-03-21
 
-Tenants: 5 | Installs: 5 | Uninstalls: 4
+Tenants: 6 | Installs: 6 | Uninstalls: 4
 `
 	if out.String() != wantTable {
 		t.Errorf("got:\n%s\nwant:\n%s", out.String(), wantTable)

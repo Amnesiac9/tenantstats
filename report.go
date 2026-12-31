@@ -22,7 +22,7 @@ type Report struct {
 
 type TenantReport struct {
 	Tenant        string           `json:"tenant"`
-	Installs      []Install        `json:"installs"`      // Installs that overlap the month, oldest first.
+	Installs      []Install        `json:"installs"`      // Every install up to the end of the month, oldest first.
 	DaysInstalled int              `json:"daysInstalled"` // Days in the month they had the app, counting partial days.
 	DaysActive    int              `json:"daysActive"`    // Days in the month with any usage.
 	Usage         map[string]int64 `json:"usage"`         // The month's total for each metric.
@@ -81,10 +81,14 @@ func MonthReport(ctx context.Context, db *sql.DB, month string) (*Report, error)
 		return tenants[name]
 	}
 
+	// Tenants that had it during the month, with their earlier installs too.
 	installs, err := db.QueryContext(ctx, `
 	SELECT tenant, installed_at, uninstalled_at
 	FROM tenant_installs
-	WHERE installed_at < $2 AND (uninstalled_at IS NULL OR uninstalled_at >= $1)
+	WHERE installed_at < $2 AND tenant IN (
+		SELECT tenant FROM tenant_installs
+		WHERE installed_at < $2 AND (uninstalled_at IS NULL OR uninstalled_at >= $1)
+	)
 	ORDER BY installed_at`, start, next)
 	if err != nil {
 		return nil, fmt.Errorf("getting installs: %w", err)

@@ -16,6 +16,7 @@ Tenants: 2 | Installs: 1 | Uninstalls: 1
 
 - **Days installed** counts any part of a day.
 - **Days active** is days with any usage.
+- **Installed** has every install up to the end of the month, including earlier ones for a tenant that came back.
 - Days and months are Pacific time.
 
 ## Setup
