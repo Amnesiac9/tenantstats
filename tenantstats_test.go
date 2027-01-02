@@ -32,7 +32,14 @@ func testDB(t *testing.T) *sql.DB {
 	t.Cleanup(func() { db.Close() })
 	db.SetMaxOpenConns(1) // Temporary tables belong to one connection.
 
-	schema, err := os.ReadFile("schema.sql")
+	migrate(t, db, "schema.sql")
+	return db
+}
+
+// migrate runs the up part of a migration, with temporary tables.
+func migrate(t *testing.T, db *sql.DB, file string) {
+	t.Helper()
+	schema, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,10 +49,9 @@ func testDB(t *testing.T) *sql.DB {
 			continue
 		}
 		if _, err := db.Exec(statement); err != nil {
-			t.Fatalf("creating the tables: %v\n%s", err, statement)
+			t.Fatalf("%s: %v\n%s", file, err, statement)
 		}
 	}
-	return db
 }
 
 func at(t *testing.T, s string) time.Time {
@@ -79,27 +85,76 @@ func countInstalls(t *testing.T, db *sql.DB, tenant string) (total, current int)
 	return total, current
 }
 
-func TestInstallAndUninstall(t *testing.T) {
+// events returns the tenant's events in order, like "install 2, uninstall".
+func events(t *testing.T, db *sql.DB, tenant string) string {
+	t.Helper()
+	var list string
+	err := db.QueryRow(`
+	SELECT COALESCE(STRING_AGG(TRIM(event || ' ' || app_version), ', ' ORDER BY id), '')
+	FROM tenant_events WHERE tenant = $1`, tenant).Scan(&list)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return list
+}
+
+func TestInstallUpgradeAndUninstall(t *testing.T) {
 	db := testDB(t)
-	steps := []struct {
+	install := func(version string) func() error { return func() error { return RecordInstall(db, "winery", version) } }
+	upgrade := func(version string) func() error { return func() error { return RecordUpgrade(db, "winery", version) } }
+	uninstall := func() error { return RecordUninstall(db, "winery") }
+	wait := func(minutes int) func() error {
+		return func() error {
+			_, err := db.Exec(`
+			UPDATE tenant_installs SET installed_at = installed_at - $1 * INTERVAL '1 minute',
+				uninstalled_at = uninstalled_at - $1 * INTERVAL '1 minute'`, minutes)
+			return err
+		}
+	}
+
+	for _, step := range []struct {
 		name           string
-		record         func(*sql.DB, string) error
+		do             func() error
 		total, current int
 	}{
-		{"uninstall with no install", RecordUninstall, 0, 0},
-		{"install", RecordInstall, 1, 1},
-		{"repeat install", RecordInstall, 1, 1},
-		{"uninstall", RecordUninstall, 1, 0},
-		{"repeat uninstall", RecordUninstall, 1, 0},
-		{"install again", RecordInstall, 2, 1},
-	}
-	for _, step := range steps {
-		if err := step.record(db, "winery"); err != nil {
+		{"uninstall with no install", uninstall, 0, 0},
+		{"install", install("1"), 1, 1},
+		{"repeat install", install("1"), 1, 1},
+		{"upgrade", upgrade("2"), 1, 1},
+		{"uninstall", uninstall, 1, 0},
+		{"repeat uninstall", uninstall, 1, 0},
+		{"install right after", install("3"), 1, 1},
+		{"uninstall again", uninstall, 1, 0},
+		{"wait 9 minutes", wait(9), 1, 0},
+		{"upgrade after 9 minutes", upgrade("4"), 1, 1},
+		{"uninstall a third time", uninstall, 1, 0},
+		{"wait 11 minutes", wait(11), 1, 0},
+		{"install after 11 minutes", install(""), 2, 1},
+		{"uninstall a fourth time", uninstall, 2, 0},
+		{"install continues the last one", install("5"), 2, 1},
+		{"uninstall a fifth time", uninstall, 2, 0},
+		{"wait an hour", wait(60), 2, 0},
+		{"upgrade without the app", upgrade("6"), 3, 1},
+	} {
+		if err := step.do(); err != nil {
 			t.Fatalf("%s: %v", step.name, err)
 		}
 		if total, current := countInstalls(t, db, "winery"); total != step.total || current != step.current {
 			t.Errorf("%s: got %d installs, %d current, want %d and %d", step.name, total, current, step.total, step.current)
 		}
+	}
+
+	const want = "uninstall, install 1, install 1, upgrade 2, uninstall, uninstall, install 3, uninstall, upgrade 4, " +
+		"uninstall, install, uninstall, install 5, uninstall, upgrade 6"
+	if got := events(t, db, "winery"); got != want {
+		t.Errorf("events: got %s\nwant %s", got, want)
+	}
+
+	if err := RecordDataDeleted(db, "winery"); err != nil {
+		t.Fatal(err)
+	}
+	if got := events(t, db, "winery"); got != want+", data_deleted" {
+		t.Errorf("events after deleting the data: got %s", got)
 	}
 }
 
@@ -108,11 +163,13 @@ func TestSyncInstalls(t *testing.T) {
 	addInstall(t, db, "tracked", "2026-01-05 12:00", "")
 	addInstall(t, db, "missed-uninstall", "2026-01-05 12:00", "")
 	addInstall(t, db, "came-back", "2026-01-05 12:00", "2026-01-07 12:00")
+	addInstall(t, db, "kept-first-date", "2026-01-05 12:00", "2026-01-07 12:00")
 
 	const users = `
 	SELECT * FROM (VALUES
 		('tracked', '2025-06-01 12:00-07'::timestamptz),
 		('came-back', '2026-02-01 12:00-08'),
+		('kept-first-date', '2026-01-05 12:00-08'),
 		('from-before-tracking', '2024-03-02 12:00-08'),
 		('no-date', NULL)
 	) AS users (tenant, createdAt)`
@@ -121,23 +178,37 @@ func TestSyncInstalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if added != 3 || ended != 1 {
-		t.Errorf("got %d added, %d ended, want 3 and 1", added, ended)
+	if added != 4 || ended != 1 {
+		t.Errorf("got %d added, %d ended, want 4 and 1", added, ended)
 	}
 	for tenant, want := range map[string][2]int{
-		"tracked": {1, 1}, "missed-uninstall": {1, 0}, "came-back": {2, 1}, "from-before-tracking": {1, 1}, "no-date": {1, 1},
+		"tracked": {1, 1}, "missed-uninstall": {1, 0}, "came-back": {2, 1}, "kept-first-date": {2, 1},
+		"from-before-tracking": {1, 1}, "no-date": {1, 1},
 	} {
 		if total, current := countInstalls(t, db, tenant); total != want[0] || current != want[1] {
 			t.Errorf("%s: got %d installs, %d current, want %d and %d", tenant, total, current, want[0], want[1])
 		}
 	}
 
-	var installedAt time.Time
-	if err := db.QueryRow("SELECT installed_at FROM tenant_installs WHERE tenant = 'from-before-tracking'").Scan(&installedAt); err != nil {
-		t.Fatal(err)
+	for tenant, want := range map[string]string{
+		"from-before-tracking": "2024-03-02 12:00", // The app's own date.
+		"kept-first-date":      "2026-01-07 12:00", // Not before they uninstalled.
+	} {
+		for _, query := range []string{
+			"SELECT installed_at FROM tenant_installs WHERE tenant = $1 AND uninstalled_at IS NULL",
+			"SELECT happened_at FROM tenant_events WHERE tenant = $1 AND event = 'install'",
+		} {
+			var installedAt time.Time
+			if err := db.QueryRow(query, tenant).Scan(&installedAt); err != nil {
+				t.Fatal(err)
+			}
+			if !installedAt.Equal(at(t, want)) {
+				t.Errorf("%s: installed at %v, want %v", tenant, installedAt, want)
+			}
+		}
 	}
-	if want := at(t, "2024-03-02 12:00"); !installedAt.Equal(want) {
-		t.Errorf("installed at %v, want the app's own date %v", installedAt, want)
+	if got := events(t, db, "missed-uninstall"); got != "uninstall" {
+		t.Errorf("events for the missed uninstall: got %q", got)
 	}
 
 	if added, ended, err := SyncInstalls(db, users); err != nil || added != 0 || ended != 0 {

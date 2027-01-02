@@ -26,6 +26,24 @@ type TenantReport struct {
 	DaysInstalled int              `json:"daysInstalled"` // Days in the month they had the app, counting partial days.
 	DaysActive    int              `json:"daysActive"`    // Days in the month with any usage.
 	Usage         map[string]int64 `json:"usage"`         // The month's total for each metric.
+
+	// What they had stored in each table at the end of the month. Empty if the app doesn't count it.
+	Storage map[string]Stored `json:"storage,omitempty"`
+}
+
+// Stored is what the tenant had stored in every table together.
+func (t TenantReport) Stored() Stored {
+	var total Stored
+	for _, stored := range t.Storage {
+		total.Rows += stored.Rows
+		total.Bytes += stored.Bytes
+	}
+	return total
+}
+
+// HasStorage is true if the app counts what its tenants have stored.
+func (r *Report) HasStorage() bool {
+	return slices.ContainsFunc(r.Tenants, func(t TenantReport) bool { return len(t.Storage) > 0 })
 }
 
 // Install is the first and last day of an install, like 2026-12-10.
@@ -139,6 +157,10 @@ func MonthReport(ctx context.Context, db *sql.DB, month string) (*Report, error)
 		return nil, fmt.Errorf("reading usage: %w", err)
 	}
 
+	if err := addStorage(ctx, db, start, tenants); err != nil {
+		return nil, err
+	}
+
 	report := &Report{Month: month, Metrics: sortedKeys(metrics), Tenants: []TenantReport{}}
 	for _, name := range sortedKeys(tenants) {
 		t := tenants[name]
@@ -192,6 +214,10 @@ func (r *Report) Write(w io.Writer) error {
 	for _, metric := range r.Metrics {
 		header = append(header, strings.ToUpper(metric))
 	}
+	hasStorage := r.HasStorage()
+	if hasStorage {
+		header = append(header, "RECORDS", "STORED")
+	}
 	fmt.Fprintln(table, strings.Join(append(header, "INSTALLED"), "\t"))
 
 	installed, uninstalled := 0, 0
@@ -199,6 +225,10 @@ func (r *Report) Write(w io.Writer) error {
 		row := []string{t.Tenant, strconv.Itoa(t.DaysInstalled), strconv.Itoa(t.DaysActive)}
 		for _, metric := range r.Metrics {
 			row = append(row, strconv.FormatInt(t.Usage[metric], 10))
+		}
+		if hasStorage {
+			stored := t.Stored()
+			row = append(row, strconv.FormatInt(stored.Rows, 10), stored.Size())
 		}
 
 		var dates []string
